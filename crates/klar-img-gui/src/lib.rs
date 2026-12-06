@@ -51,6 +51,8 @@ enum Message {
     OpenDialogFinished(Option<PathBuf>),
     ExitApp,
     Apply(Command),
+    ZoomIn,
+    ZoomOut,
     ToggleFitActual,
     ToggleCheckerboard,
     ViewportResized(Size),
@@ -91,6 +93,18 @@ impl GuiApp {
             .viewer
             .transformed_rgba()
             .map(|(w, h, rgba)| iced_image::Handle::from_rgba(w, h, rgba));
+    }
+
+    fn canvas_size(&self) -> (f32, f32) {
+        (
+            self.viewport_size.width.max(1.0),
+            (self.viewport_size.height - 52.0).max(1.0),
+        )
+    }
+
+    fn current_effective_zoom(&self) -> f32 {
+        let (cw, ch) = self.canvas_size();
+        self.viewer.effective_zoom(cw, ch)
     }
 
     fn title(&self) -> String {
@@ -162,6 +176,20 @@ impl GuiApp {
                     self.status_msg = format!("Error: {e}");
                 }
                 self.sync_image_handle();
+            }
+            Message::ZoomIn => {
+                let current_zoom = self.current_effective_zoom();
+                let _ = self.viewer.apply(Command::ZoomBy {
+                    factor: 1.25,
+                    current_zoom,
+                });
+            }
+            Message::ZoomOut => {
+                let current_zoom = self.current_effective_zoom();
+                let _ = self.viewer.apply(Command::ZoomBy {
+                    factor: 1.0 / 1.25,
+                    current_zoom,
+                });
             }
             Message::ToggleFitActual => {
                 let cmd = if self.viewer.fit_mode() == FitMode::FitToWindow {
@@ -241,22 +269,10 @@ impl GuiApp {
                 || is_char('=')
                 || matches!(physical_key, Physical::Code(Code::NumpadAdd))
             {
-                let cur = self
-                    .viewer
-                    .effective_zoom(self.viewport_size.width, self.viewport_size.height);
-                return self.update(Message::Apply(Command::ZoomBy {
-                    factor: 1.25,
-                    current_zoom: cur,
-                }));
+                return self.update(Message::ZoomIn);
             }
             if is_char('-') || matches!(physical_key, Physical::Code(Code::NumpadSubtract)) {
-                let cur = self
-                    .viewer
-                    .effective_zoom(self.viewport_size.width, self.viewport_size.height);
-                return self.update(Message::Apply(Command::ZoomBy {
-                    factor: 1.0 / 1.25,
-                    current_zoom: cur,
-                }));
+                return self.update(Message::ZoomOut);
             }
         }
 
@@ -286,23 +302,11 @@ impl GuiApp {
                         || is_char('=')
                         || matches!(physical_key, Physical::Code(Code::NumpadAdd))
                     {
-                        let cur = self
-                            .viewer
-                            .effective_zoom(self.viewport_size.width, self.viewport_size.height);
-                        return self.update(Message::Apply(Command::ZoomBy {
-                            factor: 1.25,
-                            current_zoom: cur,
-                        }));
+                        return self.update(Message::ZoomIn);
                     }
                     if is_char('-') || matches!(physical_key, Physical::Code(Code::NumpadSubtract))
                     {
-                        let cur = self
-                            .viewer
-                            .effective_zoom(self.viewport_size.width, self.viewport_size.height);
-                        return self.update(Message::Apply(Command::ZoomBy {
-                            factor: 1.0 / 1.25,
-                            current_zoom: cur,
-                        }));
+                        return self.update(Message::ZoomOut);
                     }
                     if is_char('0') || is_char('f') {
                         return self.update(Message::Apply(Command::FitToWindow));
@@ -349,7 +353,8 @@ impl GuiApp {
                 modifiers,
             }),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
-            Event::Window(window::Event::Resized(size)) => Some(Message::ViewportResized(size)),
+            Event::Window(window::Event::Opened { size, .. })
+            | Event::Window(window::Event::Resized(size)) => Some(Message::ViewportResized(size)),
             _ => None,
         })
     }
@@ -401,8 +406,8 @@ impl GuiApp {
                         "1",
                         Message::Apply(Command::ActualSize),
                     ),
-                    menu_item("Zoom In", "+", Message::Apply(Command::ZoomIn)),
-                    menu_item("Zoom Out", "-", Message::Apply(Command::ZoomOut)),
+                    menu_item("Zoom In", "+", Message::ZoomIn),
+                    menu_item("Zoom Out", "-", Message::ZoomOut),
                     menu_divider(),
                     menu_item("Rotate Right 90°", "R", Message::Apply(Command::RotateCw)),
                     menu_item(
@@ -522,11 +527,7 @@ impl GuiApp {
                 .viewer
                 .display_dimensions()
                 .unwrap_or((img.width, img.height));
-            let zoom_pct = (self.viewer.effective_zoom(
-                self.viewport_size.width,
-                self.viewport_size.height.max(100.0) - 52.0,
-            ) * 100.0)
-                .round() as u32;
+            let zoom_pct = (self.current_effective_zoom() * 100.0).round() as u32;
             let rot = self.viewer.rotation().degrees();
             let rot_str = if rot > 0 {
                 format!("{rot}°   |   ")
@@ -821,5 +822,36 @@ mod tests {
             modifiers: Modifiers::empty(),
         });
         assert!(!app.show_checkerboard);
+    }
+
+    #[test]
+    fn zoom_starts_from_fit_to_window_and_actual_size_scales() {
+        let img = DecodedImage {
+            width: 2000,
+            height: 1000,
+            rgba: vec![0; 2000 * 1000 * 4],
+            format: ImageFormat::Png,
+            byte_len: 0,
+            path: None,
+        };
+        let mut app = GuiApp::new(Viewer::from_decoded(img));
+        // Canvas size will be 1000 x 1000 -> FitToWindow effective zoom = 0.50
+        let _ = app.update(Message::ViewportResized(Size::new(1000.0, 1052.0)));
+        assert!((app.current_effective_zoom() - 0.50).abs() < 1e-4);
+
+        // ZoomIn from FitToWindow must scale 0.50 * 1.25 = 0.625 (not jump to 1.25!)
+        let _ = app.update(Message::ZoomIn);
+        assert!((app.current_effective_zoom() - 0.625).abs() < 1e-4);
+
+        // Switch to ActualSize (1.0), then ZoomOut -> 0.80
+        let _ = app.update(Message::Apply(Command::ActualSize));
+        assert!((app.current_effective_zoom() - 1.0).abs() < 1e-4);
+        let _ = app.update(Message::ZoomOut);
+        assert!((app.current_effective_zoom() - 0.80).abs() < 1e-4);
+
+        // Switch back to FitToWindow (0.50), then ZoomOut -> 0.40
+        let _ = app.update(Message::Apply(Command::FitToWindow));
+        let _ = app.update(Message::ZoomOut);
+        assert!((app.current_effective_zoom() - 0.40).abs() < 1e-4);
     }
 }
