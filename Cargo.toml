@@ -14,7 +14,22 @@ license = "MIT"
 [workspace.dependencies]
 klar-img-core = { path = "crates/klar-img-core" }
 klar-img-gui = { path = "crates/klar-img-gui" }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tiff",
+    "tga",
+    "pnm",
+    "qoi",
+    "hdr",
+    "exr",
+    "ff",
+] }
+resvg = "0.45"
 thiserror = "2"
 tempfile = "3"
 iced = { version = "0.13", features = ["canvas", "image"] }

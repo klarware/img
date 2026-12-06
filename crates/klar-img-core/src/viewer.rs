@@ -397,6 +397,36 @@ mod tests {
     }
 
     #[test]
+    fn decodes_gif_webp_bmp_ico_tiff_qoi_and_svg() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(4, 4, |x, y| {
+            image::Rgba([(x * 60) as u8, (y * 60) as u8, 180, 255])
+        }));
+
+        let cases = [
+            (image::ImageFormat::Gif, ImageFormat::Gif),
+            (image::ImageFormat::WebP, ImageFormat::WebP),
+            (image::ImageFormat::Bmp, ImageFormat::Bmp),
+            (image::ImageFormat::Ico, ImageFormat::Ico),
+            (image::ImageFormat::Tiff, ImageFormat::Tiff),
+            (image::ImageFormat::Qoi, ImageFormat::Qoi),
+        ];
+
+        for (enc_fmt, expected_fmt) in cases {
+            let mut buf = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut buf), enc_fmt)
+                .unwrap();
+            let decoded = crate::decode::decode_bytes(&buf, None).unwrap();
+            assert_eq!(decoded.format, expected_fmt);
+            assert_eq!((decoded.width, decoded.height), (4, 4));
+        }
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><rect width="16" height="12" fill="red"/></svg>"#;
+        let decoded_svg = crate::decode::decode_bytes(svg, None).unwrap();
+        assert_eq!(decoded_svg.format, ImageFormat::Svg);
+        assert_eq!((decoded_svg.width, decoded_svg.height), (16, 12));
+    }
+
+    #[test]
     fn rotation_and_flip_preserve_pixels_and_round_trip() {
         // 2x1 image: [Red, Blue]
         let decoded = DecodedImage {

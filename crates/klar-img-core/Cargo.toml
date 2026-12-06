@@ -7,6 +7,7 @@ description = "Core image viewing and gallery engine for Klar Img (GUI agnostic)
 
 [dependencies]
 image.workspace = true
+resvg.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -154,7 +154,7 @@ impl GuiApp {
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
-                            .add_filter("Images (PNG, JPEG)", SUPPORTED_EXTENSIONS)
+                            .add_filter("Images", SUPPORTED_EXTENSIONS)
                             .pick_file()
                             .await
                             .map(|h| h.path().to_path_buf())
@@ -519,7 +519,7 @@ impl GuiApp {
                     name
                 }
             }
-            None => "Open an image (Ctrl+O) or drop a PNG / JPEG onto this window".to_owned(),
+            None => "Open an image (Ctrl+O) or drop an image file onto this window".to_owned(),
         };
 
         let right_status = if let Some(img) = self.viewer.current() {

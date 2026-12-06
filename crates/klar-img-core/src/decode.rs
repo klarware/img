@@ -3,11 +3,23 @@ use std::path::{Path, PathBuf};
 use crate::error::CoreError;
 use crate::viewer::Rotation;
 
-/// Supported image formats (starting with PNG and JPEG; extensible to all formats).
+/// Supported image formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     Png,
     Jpeg,
+    Gif,
+    WebP,
+    Bmp,
+    Ico,
+    Tiff,
+    Tga,
+    Pnm,
+    Qoi,
+    Hdr,
+    OpenExr,
+    Farbfeld,
+    Svg,
 }
 
 impl ImageFormat {
@@ -15,12 +27,27 @@ impl ImageFormat {
         match self {
             ImageFormat::Png => "PNG",
             ImageFormat::Jpeg => "JPEG",
+            ImageFormat::Gif => "GIF",
+            ImageFormat::WebP => "WebP",
+            ImageFormat::Bmp => "BMP",
+            ImageFormat::Ico => "ICO",
+            ImageFormat::Tiff => "TIFF",
+            ImageFormat::Tga => "TGA",
+            ImageFormat::Pnm => "PNM",
+            ImageFormat::Qoi => "QOI",
+            ImageFormat::Hdr => "HDR",
+            ImageFormat::OpenExr => "EXR",
+            ImageFormat::Farbfeld => "Farbfeld",
+            ImageFormat::Svg => "SVG",
         }
     }
 }
 
 /// Supported file extensions for gallery discovery and file pickers.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "pbm", "pgm", "ppm",
+    "pam", "pnm", "qoi", "hdr", "exr", "ff", "svg",
+];
 
 pub fn is_supported_extension(path: &Path) -> bool {
     path.extension()
@@ -43,16 +70,105 @@ pub struct DecodedImage {
     pub path: Option<PathBuf>,
 }
 
+fn looks_like_svg(bytes: &[u8], path: Option<&Path>) -> bool {
+    if path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return true;
+    }
+    let prefix = &bytes[..bytes.len().min(512)];
+    if let Ok(s) = std::str::from_utf8(prefix) {
+        let trimmed = s.trim_start_matches('\u{feff}').trim_start();
+        return trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && s.contains("<svg"));
+    }
+    false
+}
+
+fn decode_svg(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, CoreError> {
+    let opt = resvg::usvg::Options::default();
+    let tree =
+        resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| CoreError::Svg(e.to_string()))?;
+    let raw_size = tree.size();
+    let max_dim = 4096.0_f32;
+    let scale = if raw_size.width() > max_dim || raw_size.height() > max_dim {
+        (max_dim / raw_size.width()).min(max_dim / raw_size.height())
+    } else {
+        1.0
+    };
+    let width = (raw_size.width() * scale).round().max(1.0) as u32;
+    let height = (raw_size.height() * scale).round().max(1.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| CoreError::Svg("invalid SVG dimensions".to_owned()))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+
+    // Un-premultiply RGBA for straight-alpha rendering
+    let mut rgba = pixmap.take();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = a as f32 / 255.0;
+            px[0] = ((px[0] as f32 / af).round().min(255.0)) as u8;
+            px[1] = ((px[1] as f32 / af).round().min(255.0)) as u8;
+            px[2] = ((px[2] as f32 / af).round().min(255.0)) as u8;
+        }
+    }
+
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+        format: ImageFormat::Svg,
+        byte_len: bytes.len() as u64,
+        path,
+    })
+}
+
+fn map_image_format(fmt: image::ImageFormat) -> Option<ImageFormat> {
+    match fmt {
+        image::ImageFormat::Png => Some(ImageFormat::Png),
+        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
+        image::ImageFormat::Gif => Some(ImageFormat::Gif),
+        image::ImageFormat::WebP => Some(ImageFormat::WebP),
+        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
+        image::ImageFormat::Ico => Some(ImageFormat::Ico),
+        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
+        image::ImageFormat::Tga => Some(ImageFormat::Tga),
+        image::ImageFormat::Pnm => Some(ImageFormat::Pnm),
+        image::ImageFormat::Qoi => Some(ImageFormat::Qoi),
+        image::ImageFormat::Hdr => Some(ImageFormat::Hdr),
+        image::ImageFormat::OpenExr => Some(ImageFormat::OpenExr),
+        image::ImageFormat::Farbfeld => Some(ImageFormat::Farbfeld),
+        _ => None,
+    }
+}
+
 /// Strictly decode raw image bytes into RGBA8.
 pub fn decode_bytes(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, CoreError> {
-    let guessed = image::guess_format(bytes).map_err(|_| CoreError::UnsupportedFormat)?;
-    let format = match guessed {
-        image::ImageFormat::Png => ImageFormat::Png,
-        image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-        _ => return Err(CoreError::UnsupportedFormat),
+    if looks_like_svg(bytes, path.as_deref()) {
+        return decode_svg(bytes, path);
+    }
+
+    // Try content-based sniffing first; fall back to extension for headerless formats like TGA
+    let guessed = image::guess_format(bytes).ok().or_else(|| {
+        path.as_deref()
+            .and_then(|p| image::ImageFormat::from_path(p).ok())
+    });
+
+    let Some(img_fmt) = guessed else {
+        return Err(CoreError::UnsupportedFormat);
+    };
+    let Some(format) = map_image_format(img_fmt) else {
+        return Err(CoreError::UnsupportedFormat);
     };
 
-    let dyn_img = image::load_from_memory_with_format(bytes, guessed)?;
+    let dyn_img = image::load_from_memory_with_format(bytes, img_fmt)?;
     let rgba_img = dyn_img.to_rgba8();
     let (width, height) = rgba_img.dimensions();
 
