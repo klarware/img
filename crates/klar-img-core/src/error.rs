@@ -13,4 +13,7 @@ pub enum CoreError {
 
     #[error("failed to decode SVG: {0}")]
     Svg(String),
+
+    #[error("failed to decode HEIF/HEIC: {0}")]
+    Heif(String),
 }

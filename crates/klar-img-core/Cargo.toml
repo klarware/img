@@ -10,5 +10,15 @@ image.workspace = true
 resvg.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+tempfile.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

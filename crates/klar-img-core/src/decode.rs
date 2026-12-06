@@ -20,6 +20,7 @@ pub enum ImageFormat {
     OpenExr,
     Farbfeld,
     Svg,
+    Heif,
 }
 
 impl ImageFormat {
@@ -39,6 +40,7 @@ impl ImageFormat {
             ImageFormat::OpenExr => "EXR",
             ImageFormat::Farbfeld => "Farbfeld",
             ImageFormat::Svg => "SVG",
+            ImageFormat::Heif => "HEIF",
         }
     }
 }
@@ -46,7 +48,7 @@ impl ImageFormat {
 /// Supported file extensions for gallery discovery and file pickers.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "pbm", "pgm", "ppm",
-    "pam", "pnm", "qoi", "hdr", "exr", "ff", "svg",
+    "pam", "pnm", "qoi", "hdr", "exr", "ff", "svg", "heic", "heif",
 ];
 
 pub fn is_supported_extension(path: &Path) -> bool {
@@ -153,6 +155,9 @@ fn map_image_format(fmt: image::ImageFormat) -> Option<ImageFormat> {
 pub fn decode_bytes(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, CoreError> {
     if looks_like_svg(bytes, path.as_deref()) {
         return decode_svg(bytes, path);
+    }
+    if crate::heif::looks_like_heif(bytes, path.as_deref()) {
+        return crate::heif::decode_heif(bytes, path);
     }
 
     // Try content-based sniffing first; fall back to extension for headerless formats like TGA
