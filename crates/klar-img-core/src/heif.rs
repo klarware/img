@@ -28,12 +28,13 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
         WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     };
 
     // SAFETY: Standard Win32 COM + WIC decoding calls on validated memory slice.
+    // Use STA (COINIT_APARTMENTTHREADED) so winit's OleInitialize on the main thread succeeds.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
