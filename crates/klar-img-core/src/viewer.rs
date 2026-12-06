@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::decode::{DecodedImage, decode_file, is_supported_extension, transform_rgba};
 use crate::error::CoreError;
 
-const MIN_ZOOM: f32 = 0.05;
+const MIN_ZOOM: f32 = 0.01;
+const MIN_FIT_ZOOM: f32 = 0.001;
 const MAX_ZOOM: f32 = 32.0;
 const ZOOM_STEP: f32 = 1.25;
 
@@ -116,6 +117,63 @@ impl Viewer {
         Ok(())
     }
 
+    /// Install an already-decoded image (e.g. from an async worker) and optionally rescan its gallery.
+    pub fn load_decoded(&mut self, decoded: DecodedImage, gallery_idx: Option<usize>) {
+        if let Some(idx) = gallery_idx {
+            self.gallery_index = Some(idx);
+        } else if let Some(path) = decoded.path.clone() {
+            self.scan_gallery(&path);
+        }
+        self.current = Some(decoded);
+        self.reset_transform();
+        self.transform_version = self.transform_version.wrapping_add(1);
+    }
+
+    /// Return ordered `(gallery_index, path)` candidates for a gallery navigation command
+    /// so async frontends can decode off the UI thread while still skipping corrupt files.
+    pub fn gallery_candidates(&self, cmd: Command) -> Vec<(usize, PathBuf)> {
+        let len = self.gallery.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        match cmd {
+            Command::NextImage => {
+                let Some(start) = self.gallery_index else {
+                    return Vec::new();
+                };
+                if len <= 1 {
+                    return Vec::new();
+                }
+                (1..len)
+                    .map(|step| {
+                        let i = (start + step) % len;
+                        (i, self.gallery[i].clone())
+                    })
+                    .collect()
+            }
+            Command::PrevImage => {
+                let Some(start) = self.gallery_index else {
+                    return Vec::new();
+                };
+                if len <= 1 {
+                    return Vec::new();
+                }
+                (1..len)
+                    .map(|step| {
+                        let i = (start + len - step) % len;
+                        (i, self.gallery[i].clone())
+                    })
+                    .collect()
+            }
+            Command::FirstImage => (0..len).map(|i| (i, self.gallery[i].clone())).collect(),
+            Command::LastImage => (0..len)
+                .rev()
+                .map(|i| (i, self.gallery[i].clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn scan_gallery(&mut self, current_path: &Path) {
         self.gallery.clear();
         self.gallery_index = None;
@@ -132,7 +190,7 @@ impl Viewer {
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && is_supported_extension(p))
+            .filter(|p| is_supported_extension(p) && p.is_file())
             .collect();
 
         files.sort_by_cached_key(|p| {
@@ -147,6 +205,14 @@ impl Viewer {
         let idx = files
             .iter()
             .position(|p| p.file_name() == cur_name)
+            .or_else(|| {
+                let cur_str = cur_name.and_then(|s| s.to_str())?;
+                files.iter().position(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(cur_str))
+                })
+            })
             .or_else(|| {
                 let canonical_cur = std::fs::canonicalize(current_path).ok()?;
                 files
@@ -228,7 +294,7 @@ impl Viewer {
                 }
                 let scale_x = viewport_w / w as f32;
                 let scale_y = viewport_h / h as f32;
-                scale_x.min(scale_y).clamp(MIN_ZOOM, 1.0)
+                scale_x.min(scale_y).clamp(MIN_FIT_ZOOM, 1.0)
             }
         }
     }
@@ -297,8 +363,10 @@ impl Viewer {
                 self.pan_y = 0.0;
             }
             Command::Pan { dx, dy } => {
-                self.pan_x += dx;
-                self.pan_y += dy;
+                if dx.is_finite() && dy.is_finite() {
+                    self.pan_x += dx;
+                    self.pan_y += dy;
+                }
             }
             Command::RotateCw => {
                 // Because `transform_rgba` applies flips after rotation, when an odd number of
@@ -335,14 +403,25 @@ impl Viewer {
             }
             Command::NextImage => self.step_gallery(1)?,
             Command::PrevImage => self.step_gallery(-1)?,
-            Command::FirstImage => self.jump_gallery(0)?,
-            Command::LastImage => {
-                if !self.gallery.is_empty() {
-                    self.jump_gallery(self.gallery.len() - 1)?;
-                }
-            }
+            Command::FirstImage => self.jump_first_valid(0..self.gallery.len())?,
+            Command::LastImage => self.jump_first_valid((0..self.gallery.len()).rev())?,
         }
         Ok(())
+    }
+
+    fn jump_first_valid(&mut self, indices: impl Iterator<Item = usize>) -> Result<(), CoreError> {
+        let mut last_err = None;
+        for idx in indices {
+            match self.jump_gallery(idx) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(())
+        }
     }
 
     fn step_gallery(&mut self, delta: isize) -> Result<(), CoreError> {
@@ -519,6 +598,17 @@ mod tests {
         // NextImage skips corrupt file and lands on c.png
         viewer.apply(Command::NextImage).unwrap();
         assert_eq!(viewer.gallery_position(), Some((3, 3)));
+        assert_eq!(viewer.display_dimensions(), Some((4, 4)));
+
+        // FirstImage and LastImage also skip corrupt boundary files
+        let bad_first = dir.path().join("0_corrupt.png");
+        let bad_last = dir.path().join("z_corrupt.png");
+        std::fs::write(&bad_first, b"corrupt").unwrap();
+        std::fs::write(&bad_last, b"corrupt").unwrap();
+        viewer.open(&c).unwrap();
+        viewer.apply(Command::FirstImage).unwrap();
+        assert_eq!(viewer.display_dimensions(), Some((2, 2)));
+        viewer.apply(Command::LastImage).unwrap();
         assert_eq!(viewer.display_dimensions(), Some((4, 4)));
     }
 

@@ -14,7 +14,7 @@ use iced::{
     Background, Border, Color, Element, Length, Padding, Point, Rectangle, Renderer, Size,
     Subscription, Task, Theme, window,
 };
-use klar_img_core::{Command, FitMode, SUPPORTED_EXTENSIONS, Viewer};
+use klar_img_core::{Command, DecodedImage, FitMode, SUPPORTED_EXTENSIONS, Viewer, decode_file};
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-img-64.rgba");
 const MULTI_CLICK_MS: u64 = 400;
@@ -49,6 +49,11 @@ enum Message {
     CloseMenu,
     OpenFile,
     OpenDialogFinished(Option<PathBuf>),
+    LoadFinished {
+        req_id: u64,
+        gallery_idx: Option<usize>,
+        result: Result<DecodedImage, String>,
+    },
     ExitApp,
     Apply(Command),
     ZoomIn,
@@ -65,6 +70,8 @@ struct GuiApp {
     viewport_size: Size,
     show_checkerboard: bool,
     open_menu: Option<MenuKind>,
+    dialog_open: bool,
+    load_gen: u64,
     status_msg: String,
 }
 
@@ -77,10 +84,28 @@ impl GuiApp {
             viewport_size: Size::new(960.0, 640.0),
             show_checkerboard: true,
             open_menu: None,
+            dialog_open: false,
+            load_gen: 0,
             status_msg: String::new(),
         };
         app.sync_image_handle();
         app
+    }
+
+    fn spawn_decode_path(&mut self, path: PathBuf) -> Task<Message> {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let req_id = self.load_gen;
+        self.status_msg = "Loading...".to_owned();
+        Task::perform(
+            async move {
+                decode_file(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))
+            },
+            move |result| Message::LoadFinished {
+                req_id,
+                gallery_idx: None,
+                result,
+            },
+        )
     }
 
     fn sync_image_handle(&mut self) {
@@ -152,6 +177,10 @@ impl GuiApp {
                 self.viewport_size = size;
             }
             Message::OpenFile => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                self.dialog_open = true;
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -163,16 +192,70 @@ impl GuiApp {
                     Message::OpenDialogFinished,
                 );
             }
-            Message::OpenDialogFinished(Some(path)) | Message::FileDropped(path) => {
-                if let Err(e) = self.viewer.open(&path) {
-                    self.status_msg = format!("Cannot open {}: {e}", path.display());
-                } else {
-                    self.sync_image_handle();
+            Message::OpenDialogFinished(opt_path) => {
+                self.dialog_open = false;
+                if let Some(path) = opt_path {
+                    return self.spawn_decode_path(path);
                 }
             }
-            Message::OpenDialogFinished(None) => {}
+            Message::FileDropped(path) => {
+                return self.spawn_decode_path(path);
+            }
+            Message::LoadFinished {
+                req_id,
+                gallery_idx,
+                result,
+            } => {
+                if req_id != self.load_gen {
+                    return Task::none();
+                }
+                match result {
+                    Ok(decoded) => {
+                        self.viewer.load_decoded(decoded, gallery_idx);
+                        self.sync_image_handle();
+                    }
+                    Err(e) => {
+                        self.status_msg = e;
+                    }
+                }
+            }
             Message::ExitApp => return fast_exit(),
             Message::Apply(cmd) => {
+                if matches!(
+                    cmd,
+                    Command::NextImage
+                        | Command::PrevImage
+                        | Command::FirstImage
+                        | Command::LastImage
+                ) {
+                    let candidates = self.viewer.gallery_candidates(cmd);
+                    if !candidates.is_empty() {
+                        self.load_gen = self.load_gen.wrapping_add(1);
+                        let req_id = self.load_gen;
+                        self.status_msg = "Loading...".to_owned();
+                        return Task::perform(
+                            async move {
+                                let mut last_err = None;
+                                for (idx, path) in candidates {
+                                    match decode_file(&path) {
+                                        Ok(decoded) => return (Some(idx), Ok(decoded)),
+                                        Err(e) => last_err = Some(format!("Error: {e}")),
+                                    }
+                                }
+                                (
+                                    None,
+                                    Err(last_err.unwrap_or_else(|| "No readable images".to_owned())),
+                                )
+                            },
+                            move |(gallery_idx, result)| Message::LoadFinished {
+                                req_id,
+                                gallery_idx,
+                                result,
+                            },
+                        );
+                    }
+                    return Task::none();
+                }
                 if let Err(e) = self.viewer.apply(cmd) {
                     self.status_msg = format!("Error: {e}");
                 }
@@ -244,7 +327,11 @@ impl GuiApp {
 
         let is_char = |target: char| -> bool {
             let t = target.to_ascii_lowercase();
-            logical_char(&key) == Some(t) || logical_char(&modified_key) == Some(t)
+            if cmd_mod || alt {
+                logical_char(&key) == Some(t) || logical_char(&modified_key) == Some(t)
+            } else {
+                logical_char(&modified_key).or_else(|| logical_char(&key)) == Some(t)
+            }
         };
 
         if alt && !cmd_mod {
@@ -752,9 +839,13 @@ impl<'a> Program<Message> for ImageCanvas<'a> {
                     Size::new(vis_x1 - vis_x0, vis_y1 - vis_y0),
                     c2,
                 );
-                let vis_area = (vis_x1 - vis_x0) * (vis_y1 - vis_y0);
-                // Keep total drawn cells bounded even on 4K displays
-                let cell = ((vis_area / 3000.0).sqrt()).max(16.0);
+                // Use a stable viewport-tier cell size (never depends on clipped vis_area)
+                // so checkerboard squares do not swim while panning past viewport edges.
+                let cell = if bounds.width.max(bounds.height) > 2000.0 {
+                    32.0
+                } else {
+                    20.0
+                };
                 let start_col = ((vis_x0 - img_rect.x) / cell).floor().max(0.0) as usize;
                 let end_col = ((vis_x1 - img_rect.x) / cell).ceil().max(0.0) as usize;
                 let start_row = ((vis_y0 - img_rect.y) / cell).floor().max(0.0) as usize;
@@ -784,7 +875,10 @@ impl<'a> Program<Message> for ImageCanvas<'a> {
 /// Launch the cross-platform `iced` GUI frontend.
 fn fast_exit() -> Task<Message> {
     #[cfg(not(test))]
-    std::process::exit(0);
+    {
+        klar_img_core::diag::info("clean exit");
+        std::process::exit(0);
+    }
     #[cfg(test)]
     iced::exit()
 }

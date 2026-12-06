@@ -105,6 +105,9 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
             .GetSize(&mut width, &mut height)
             .map_err(|e| CoreError::Heif(format!("WIC GetSize failed: {e}")))?;
 
+        if width == 0 || height == 0 {
+            return Err(CoreError::Heif("image has zero dimensions".to_owned()));
+        }
         let stride = width
             .checked_mul(4)
             .ok_or_else(|| CoreError::Heif("image width overflow".to_owned()))?;
@@ -196,10 +199,11 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
 
     let png_bytes = std::fs::read(&resolved_out)?;
     let dyn_img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)?;
-    let rgba_img = dyn_img.to_rgba8();
+    let may_have_alpha = dyn_img.color().has_alpha();
+    let rgba_img = dyn_img.into_rgba8();
     let (width, height) = rgba_img.dimensions();
     let rgba = rgba_img.into_raw();
-    let has_transparency = rgba_has_transparency(&rgba);
+    let has_transparency = may_have_alpha && rgba_has_transparency(&rgba);
 
     Ok(DecodedImage {
         width,
