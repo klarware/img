@@ -1,4 +1,7 @@
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+
+use image::ImageDecoder;
 
 use crate::error::CoreError;
 use crate::viewer::Rotation;
@@ -67,29 +70,31 @@ pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub has_transparency: bool,
     pub format: ImageFormat,
     pub byte_len: u64,
     pub path: Option<PathBuf>,
 }
 
-fn looks_like_svg(bytes: &[u8], path: Option<&Path>) -> bool {
-    if path
-        .and_then(|p| p.extension())
+pub fn rgba_has_transparency(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255)
+}
+
+fn looks_like_svg_content(bytes: &[u8]) -> bool {
+    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+    let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && prefix.contains("<svg"))
+}
+
+fn has_svg_extension(path: Option<&Path>) -> bool {
+    path.and_then(|p| p.extension())
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-    {
-        return true;
-    }
-    let prefix = &bytes[..bytes.len().min(512)];
-    if let Ok(s) = std::str::from_utf8(prefix) {
-        let trimmed = s.trim_start_matches('\u{feff}').trim_start();
-        return trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && s.contains("<svg"));
-    }
-    false
 }
 
 fn decode_svg(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, CoreError> {
-    let opt = resvg::usvg::Options::default();
+    let mut opt = resvg::usvg::Options::default();
+    opt.fontdb_mut().load_system_fonts();
     let tree =
         resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| CoreError::Svg(e.to_string()))?;
     let raw_size = tree.size();
@@ -122,10 +127,13 @@ fn decode_svg(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, CoreE
         }
     }
 
+    let has_transparency = rgba_has_transparency(&rgba);
+
     Ok(DecodedImage {
         width,
         height,
         rgba,
+        has_transparency,
         format: ImageFormat::Svg,
         byte_len: bytes.len() as u64,
         path,
@@ -151,40 +159,56 @@ fn map_image_format(fmt: image::ImageFormat) -> Option<ImageFormat> {
     }
 }
 
-/// Strictly decode raw image bytes into RGBA8.
+/// Strictly decode raw image bytes into RGBA8, applying EXIF orientation automatically.
 pub fn decode_bytes(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, CoreError> {
-    if looks_like_svg(bytes, path.as_deref()) {
+    // 1. Content-based sniffing first so misnamed files still decode accurately
+    if looks_like_svg_content(bytes) {
+        return decode_svg(bytes, path);
+    }
+    if crate::heif::looks_like_heif_content(bytes) {
+        return crate::heif::decode_heif(bytes, path);
+    }
+
+    let guessed = image::guess_format(bytes).ok().or_else(|| {
+        path.as_deref()
+            .and_then(|p| image::ImageFormat::from_path(p).ok())
+    });
+
+    if let Some(img_fmt) = guessed
+        && let Some(format) = map_image_format(img_fmt)
+    {
+        let mut decoder =
+            image::ImageReader::with_format(Cursor::new(bytes), img_fmt).into_decoder()?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut dyn_img = image::DynamicImage::from_decoder(decoder)?;
+        dyn_img.apply_orientation(orientation);
+        let rgba_img = dyn_img.to_rgba8();
+        let (width, height) = rgba_img.dimensions();
+        let rgba = rgba_img.into_raw();
+        let has_transparency = rgba_has_transparency(&rgba);
+
+        return Ok(DecodedImage {
+            width,
+            height,
+            rgba,
+            has_transparency,
+            format,
+            byte_len: bytes.len() as u64,
+            path,
+        });
+    }
+
+    // 2. Extension-based fallbacks for SVG/HEIF when magic bytes didn't match
+    if has_svg_extension(path.as_deref()) {
         return decode_svg(bytes, path);
     }
     if crate::heif::looks_like_heif(bytes, path.as_deref()) {
         return crate::heif::decode_heif(bytes, path);
     }
 
-    // Try content-based sniffing first; fall back to extension for headerless formats like TGA
-    let guessed = image::guess_format(bytes).ok().or_else(|| {
-        path.as_deref()
-            .and_then(|p| image::ImageFormat::from_path(p).ok())
-    });
-
-    let Some(img_fmt) = guessed else {
-        return Err(CoreError::UnsupportedFormat);
-    };
-    let Some(format) = map_image_format(img_fmt) else {
-        return Err(CoreError::UnsupportedFormat);
-    };
-
-    let dyn_img = image::load_from_memory_with_format(bytes, img_fmt)?;
-    let rgba_img = dyn_img.to_rgba8();
-    let (width, height) = rgba_img.dimensions();
-
-    Ok(DecodedImage {
-        width,
-        height,
-        rgba: rgba_img.into_raw(),
-        format,
-        byte_len: bytes.len() as u64,
-        path,
-    })
+    Err(CoreError::UnsupportedFormat)
 }
 
 /// Read and decode an image file from disk.
@@ -225,12 +249,13 @@ pub fn transform_rgba(
     flip_h: bool,
     flip_v: bool,
 ) -> (u32, u32, Vec<u8>) {
-    if rotation == Rotation::Deg0 && !flip_h && !flip_v {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if rgba.len() != expected || (rotation == Rotation::Deg0 && !flip_h && !flip_v) {
         return (width, height, rgba.to_vec());
     }
 
-    let w = width as usize;
-    let h = height as usize;
     let (out_w, out_h) = match rotation {
         Rotation::Deg0 | Rotation::Deg180 => (w, h),
         Rotation::Deg90 | Rotation::Deg270 => (h, w),

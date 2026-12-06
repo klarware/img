@@ -124,7 +124,8 @@ impl GuiApp {
             Message::ToggleMenu(_)
             | Message::HoverMenu(_)
             | Message::CloseMenu
-            | Message::ViewportResized(_) => {}
+            | Message::ViewportResized(_)
+            | Message::KeyEvent { .. } => {}
             _ => {
                 self.open_menu = None;
                 self.status_msg.clear();
@@ -400,7 +401,11 @@ impl GuiApp {
             MenuKind::View => (
                 44.0,
                 vec![
-                    menu_item("Fit to Window", "0", Message::Apply(Command::FitToWindow)),
+                    menu_item(
+                        "Fit to Window",
+                        "0 / Esc",
+                        Message::Apply(Command::FitToWindow),
+                    ),
                     menu_item(
                         "Actual Size (100%)",
                         "1",
@@ -431,7 +436,7 @@ impl GuiApp {
                         "B",
                         Message::ToggleCheckerboard,
                     ),
-                    menu_item("Reset View", "Esc", Message::Apply(Command::ResetView)),
+                    menu_item("Reset View", "", Message::Apply(Command::ResetView)),
                 ],
             ),
         };
@@ -659,8 +664,9 @@ impl<'a> Program<Message> for ImageCanvas<'a> {
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(prev) = state.dragging_from
-                    && let Some(pos) = cursor.position_in(bounds)
+                    && let Some(abs_pos) = cursor.position()
                 {
+                    let pos = Point::new(abs_pos.x - bounds.x, abs_pos.y - bounds.y);
                     state.dragging_from = Some(pos);
                     let dx = pos.x - prev.x;
                     let dy = pos.y - prev.y;
@@ -724,32 +730,44 @@ impl<'a> Program<Message> for ImageCanvas<'a> {
         let y = (bounds.height - draw_h) * 0.5 + pan_y;
         let img_rect = Rectangle::new(Point::new(x, y), Size::new(draw_w, draw_h));
 
-        if self.show_checkerboard {
-            let cell = 12.0_f32;
+        let needs_checkerboard = self.show_checkerboard
+            && self
+                .viewer
+                .current()
+                .is_some_and(|img| img.has_transparency);
+
+        if needs_checkerboard {
             let c1 = Color::from_rgb8(0x2A, 0x2C, 0x31);
             let c2 = Color::from_rgb8(0x20, 0x22, 0x26);
-            // Clip checkerboard to visible intersection with canvas bounds
             let vis_x0 = img_rect.x.max(0.0);
             let vis_y0 = img_rect.y.max(0.0);
             let vis_x1 = (img_rect.x + img_rect.width).min(bounds.width);
             let vis_y1 = (img_rect.y + img_rect.height).min(bounds.height);
             if vis_x1 > vis_x0 && vis_y1 > vis_y0 {
+                // Fill base once with c2, then only draw alternating c1 cells (half the geometry)
+                frame.fill_rectangle(
+                    Point::new(vis_x0, vis_y0),
+                    Size::new(vis_x1 - vis_x0, vis_y1 - vis_y0),
+                    c2,
+                );
+                let vis_area = (vis_x1 - vis_x0) * (vis_y1 - vis_y0);
+                // Keep total drawn cells bounded even on 4K displays
+                let cell = ((vis_area / 3000.0).sqrt()).max(16.0);
                 let start_col = ((vis_x0 - img_rect.x) / cell).floor().max(0.0) as usize;
                 let end_col = ((vis_x1 - img_rect.x) / cell).ceil().max(0.0) as usize;
                 let start_row = ((vis_y0 - img_rect.y) / cell).floor().max(0.0) as usize;
                 let end_row = ((vis_y1 - img_rect.y) / cell).ceil().max(0.0) as usize;
                 for r in start_row..end_row {
                     for c in start_col..end_col {
+                        if !(r + c).is_multiple_of(2) {
+                            continue;
+                        }
                         let cx = (img_rect.x + c as f32 * cell).max(vis_x0);
                         let cy = (img_rect.y + r as f32 * cell).max(vis_y0);
                         let cw = (img_rect.x + (c + 1) as f32 * cell).min(vis_x1) - cx;
                         let ch = (img_rect.y + (r + 1) as f32 * cell).min(vis_y1) - cy;
                         if cw > 0.0 && ch > 0.0 {
-                            frame.fill_rectangle(
-                                Point::new(cx, cy),
-                                Size::new(cw, ch),
-                                if (r + c).is_multiple_of(2) { c1 } else { c2 },
-                            );
+                            frame.fill_rectangle(Point::new(cx, cy), Size::new(cw, ch), c1);
                         }
                     }
                 }
@@ -785,6 +803,7 @@ mod tests {
             width: 4,
             height: 2,
             rgba: vec![255; 4 * 2 * 4],
+            has_transparency: false,
             format: ImageFormat::Png,
             byte_len: 32,
             path: None,
@@ -830,6 +849,7 @@ mod tests {
             width: 2000,
             height: 1000,
             rgba: vec![0; 2000 * 1000 * 4],
+            has_transparency: false,
             format: ImageFormat::Png,
             byte_len: 0,
             path: None,
@@ -853,5 +873,31 @@ mod tests {
         let _ = app.update(Message::Apply(Command::FitToWindow));
         let _ = app.update(Message::ZoomOut);
         assert!((app.current_effective_zoom() - 0.40).abs() < 1e-4);
+    }
+
+    #[test]
+    fn menu_escape_and_alt_toggle_work_without_resetting_zoom() {
+        let mut app = test_app();
+        let _ = app.update(Message::Apply(Command::ActualSize));
+        assert_eq!(app.viewer.fit_mode(), FitMode::ActualSize);
+
+        // Alt+F opens File menu, Alt+F again toggles it closed
+        let _ = app.update(Message::KeyEvent {
+            key: Key::Character("f".into()),
+            modified_key: Key::Character("f".into()),
+            physical_key: Physical::Code(Code::KeyF),
+            modifiers: Modifiers::ALT,
+        });
+        assert_eq!(app.open_menu, Some(MenuKind::File));
+
+        // Esc closes only the menu, leaving ActualSize intact
+        let _ = app.update(Message::KeyEvent {
+            key: Key::Named(Named::Escape),
+            modified_key: Key::Named(Named::Escape),
+            physical_key: Physical::Code(Code::Escape),
+            modifiers: Modifiers::empty(),
+        });
+        assert_eq!(app.open_menu, None);
+        assert_eq!(app.viewer.fit_mode(), FitMode::ActualSize);
     }
 }

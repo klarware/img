@@ -135,27 +135,24 @@ impl Viewer {
             .filter(|p| p.is_file() && is_supported_extension(p))
             .collect();
 
-        files.sort_by(|a, b| {
-            let na = a
+        files.sort_by_cached_key(|p| {
+            let name = p
                 .file_name()
-                .map(|s| s.to_string_lossy().to_lowercase())
+                .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let nb = b
-                .file_name()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            na.cmp(&nb)
+            (name.to_lowercase(), name)
         });
 
-        let canonical_cur = std::fs::canonicalize(current_path).ok();
-        let idx = files.iter().position(|p| {
-            if let Some(ref cc) = canonical_cur
-                && let Ok(cp) = std::fs::canonicalize(p)
-            {
-                return &cp == cc;
-            }
-            p.file_name() == current_path.file_name()
-        });
+        let cur_name = current_path.file_name();
+        let idx = files
+            .iter()
+            .position(|p| p.file_name() == cur_name)
+            .or_else(|| {
+                let canonical_cur = std::fs::canonicalize(current_path).ok()?;
+                files
+                    .iter()
+                    .position(|p| std::fs::canonicalize(p).ok().as_ref() == Some(&canonical_cur))
+            });
 
         self.gallery = files;
         self.gallery_index = idx;
@@ -274,8 +271,19 @@ impl Viewer {
                 factor,
                 current_zoom,
             } => {
+                if !factor.is_finite()
+                    || factor <= 0.0
+                    || !current_zoom.is_finite()
+                    || current_zoom <= 0.0
+                {
+                    return Ok(());
+                }
+                let new_zoom = (current_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                let ratio = new_zoom / current_zoom;
                 self.fit_mode = FitMode::Custom;
-                self.zoom = (current_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.zoom = new_zoom;
+                self.pan_x *= ratio;
+                self.pan_y *= ratio;
             }
             Command::ActualSize => {
                 self.fit_mode = FitMode::ActualSize;
@@ -293,11 +301,21 @@ impl Viewer {
                 self.pan_y += dy;
             }
             Command::RotateCw => {
-                self.rotation = self.rotation.cw();
+                // Because `transform_rgba` applies flips after rotation, when an odd number of
+                // flips are active, visual clockwise rotation corresponds to `rotation.ccw()`.
+                self.rotation = if self.flip_h ^ self.flip_v {
+                    self.rotation.ccw()
+                } else {
+                    self.rotation.cw()
+                };
                 self.transform_version = self.transform_version.wrapping_add(1);
             }
             Command::RotateCcw => {
-                self.rotation = self.rotation.ccw();
+                self.rotation = if self.flip_h ^ self.flip_v {
+                    self.rotation.cw()
+                } else {
+                    self.rotation.ccw()
+                };
                 self.transform_version = self.transform_version.wrapping_add(1);
             }
             Command::FlipHorizontal => {
@@ -309,8 +327,11 @@ impl Viewer {
                 self.transform_version = self.transform_version.wrapping_add(1);
             }
             Command::ResetView => {
+                let pixels_changed = self.rotation != Rotation::Deg0 || self.flip_h || self.flip_v;
                 self.reset_transform();
-                self.transform_version = self.transform_version.wrapping_add(1);
+                if pixels_changed {
+                    self.transform_version = self.transform_version.wrapping_add(1);
+                }
             }
             Command::NextImage => self.step_gallery(1)?,
             Command::PrevImage => self.step_gallery(-1)?,
@@ -325,15 +346,27 @@ impl Viewer {
     }
 
     fn step_gallery(&mut self, delta: isize) -> Result<(), CoreError> {
-        let Some(idx) = self.gallery_index else {
+        let Some(start_idx) = self.gallery_index else {
             return Ok(());
         };
-        if self.gallery.len() <= 1 {
+        let len = self.gallery.len();
+        if len <= 1 {
             return Ok(());
         }
-        let len = self.gallery.len() as isize;
-        let next = (idx as isize + delta).rem_euclid(len) as usize;
-        self.jump_gallery(next)
+        let mut last_err = None;
+        let mut idx = start_idx;
+        for _ in 0..(len - 1) {
+            idx = (idx as isize + delta).rem_euclid(len as isize) as usize;
+            match self.jump_gallery(idx) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(())
+        }
     }
 
     fn jump_gallery(&mut self, idx: usize) -> Result<(), CoreError> {
@@ -433,6 +466,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            has_transparency: false,
             format: ImageFormat::Png,
             byte_len: 8,
             path: None,
@@ -454,11 +488,38 @@ mod tests {
         assert_eq!((w, h), (2, 1));
         assert_eq!(&px[0..4], &[255, 0, 0, 255]);
 
-        // Horizontal flip swaps Red and Blue
+        // Horizontal flip swaps Red and Blue -> [Blue, Red]
         viewer.apply(Command::FlipHorizontal).unwrap();
         let (_, _, px) = viewer.transformed_rgba().unwrap();
         assert_eq!(&px[0..4], &[0, 0, 255, 255]);
         assert_eq!(&px[4..8], &[255, 0, 0, 255]);
+
+        // Rotating clockwise after FlipHorizontal must visually rotate [Blue, Red] -> top=Blue, bottom=Red
+        viewer.apply(Command::RotateCw).unwrap();
+        let (w, h, px) = viewer.transformed_rgba().unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(&px[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&px[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn gallery_skips_corrupt_files() {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a.png");
+        let bad = dir.path().join("b_corrupt.jpg");
+        let c = dir.path().join("c.png");
+        std::fs::write(&a, make_png_bytes(2, 2)).unwrap();
+        std::fs::write(&bad, b"not a valid jpeg").unwrap();
+        std::fs::write(&c, make_png_bytes(4, 4)).unwrap();
+
+        let mut viewer = Viewer::new();
+        viewer.open(&a).unwrap();
+        assert_eq!(viewer.gallery_position(), Some((1, 3)));
+
+        // NextImage skips corrupt file and lands on c.png
+        viewer.apply(Command::NextImage).unwrap();
+        assert_eq!(viewer.gallery_position(), Some((3, 3)));
+        assert_eq!(viewer.display_dimensions(), Some((4, 4)));
     }
 
     #[test]
@@ -494,6 +555,7 @@ mod tests {
             width: 2000,
             height: 1000,
             rgba: vec![0; 2000 * 1000 * 4],
+            has_transparency: false,
             format: ImageFormat::Png,
             byte_len: 0,
             path: None,
@@ -505,6 +567,7 @@ mod tests {
             width: 100,
             height: 100,
             rgba: vec![0; 100 * 100 * 4],
+            has_transparency: false,
             format: ImageFormat::Png,
             byte_len: 0,
             path: None,

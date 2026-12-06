@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::decode::{DecodedImage, ImageFormat};
+use crate::decode::{DecodedImage, ImageFormat, rgba_has_transparency};
 use crate::error::CoreError;
 
 const HEIF_BRANDS: &[[u8; 4]] = &[
@@ -8,17 +8,41 @@ const HEIF_BRANDS: &[[u8; 4]] = &[
     *b"msf1",
 ];
 
-/// Detect HEIC/HEIF by ISO BMFF `ftyp` major brand or file extension.
-pub fn looks_like_heif(bytes: &[u8], path: Option<&Path>) -> bool {
+#[cfg(target_os = "windows")]
+const MAX_HEIF_ALLOC_BYTES: usize = 512 * 1024 * 1024; // 512 MiB cap
+
+/// Detect HEIC/HEIF strictly from ISO BMFF `ftyp` magic bytes.
+pub fn looks_like_heif_content(bytes: &[u8]) -> bool {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         let brand: [u8; 4] = [bytes[8], bytes[9], bytes[10], bytes[11]];
-        if HEIF_BRANDS.contains(&brand) {
-            return true;
-        }
+        return HEIF_BRANDS.contains(&brand);
+    }
+    false
+}
+
+/// Detect HEIC/HEIF by ISO BMFF `ftyp` major brand or file extension.
+pub fn looks_like_heif(bytes: &[u8], path: Option<&Path>) -> bool {
+    if looks_like_heif_content(bytes) {
+        return true;
     }
     path.and_then(|p| p.extension())
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif"))
+}
+
+#[cfg(target_os = "windows")]
+struct ComGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Only uninitializes COM if CoInitializeEx returned S_OK or S_FALSE.
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -33,8 +57,10 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
 
     // SAFETY: Standard Win32 COM + WIC decoding calls on validated memory slice.
     // Use STA (COINIT_APARTMENTTHREADED) so winit's OleInitialize on the main thread succeeds.
+    // `_com_guard` is declared first so all COM interfaces drop before `CoUninitialize`.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComGuard(hr.is_ok());
 
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -85,16 +111,23 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
         let total = (stride as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| CoreError::Heif("image size overflow".to_owned()))?;
-        let mut rgba = vec![0u8; total];
+        if total > MAX_HEIF_ALLOC_BYTES || u32::try_from(total).is_err() {
+            return Err(CoreError::Heif(format!(
+                "image dimensions {width}x{height} exceed 512 MiB safety limit"
+            )));
+        }
 
+        let mut rgba = vec![0u8; total];
         converter
             .CopyPixels(std::ptr::null(), stride, &mut rgba)
             .map_err(|e| CoreError::Heif(format!("WIC CopyPixels failed: {e}")))?;
 
+        let has_transparency = rgba_has_transparency(&rgba);
         Ok(DecodedImage {
             width,
             height,
             rgba,
+            has_transparency,
             format: ImageFormat::Heif,
             byte_len: bytes.len() as u64,
             path,
@@ -111,14 +144,13 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
     let out_path = tmp_dir.path().join("output.png");
     std::fs::write(&in_path, bytes)?;
 
-    let ok = if cfg!(target_os = "macos") {
+    let output = if cfg!(target_os = "macos") {
         Command::new("sips")
             .args(["-s", "format", "png"])
             .arg(&in_path)
             .arg("--out")
             .arg(&out_path)
             .output()
-            .is_ok_and(|o| o.status.success())
     } else {
         Command::new("heif-convert")
             .arg("-q")
@@ -126,27 +158,54 @@ pub fn decode_heif(bytes: &[u8], path: Option<PathBuf>) -> Result<DecodedImage, 
             .arg(&in_path)
             .arg(&out_path)
             .output()
-            .is_ok_and(|o| o.status.success())
     };
 
-    if !ok || !out_path.is_file() {
-        return Err(CoreError::Heif(if cfg!(target_os = "macos") {
-            "macOS sips failed to decode HEIF/HEIC image".to_owned()
-        } else {
-            "HEIF/HEIC decoding on Linux requires 'heif-convert' (sudo apt install libheif-examples)"
-                .to_owned()
-        }));
+    let output = match output {
+        Ok(o) => o,
+        Err(_) => {
+            return Err(CoreError::Heif(if cfg!(target_os = "macos") {
+                "macOS sips not available to decode HEIF/HEIC".to_owned()
+            } else {
+                "HEIF/HEIC decoding on Linux requires 'heif-convert' (sudo apt install libheif-examples)"
+                    .to_owned()
+            }));
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CoreError::Heif(format!(
+            "HEIF decoder failed: {}",
+            stderr.trim()
+        )));
     }
 
-    let png_bytes = std::fs::read(&out_path)?;
+    // Multi-image HEIC files (e.g. iPhone Live Photos) write `output-1.png` instead of `output.png`
+    let resolved_out = if out_path.is_file() {
+        out_path
+    } else {
+        let numbered = tmp_dir.path().join("output-1.png");
+        if numbered.is_file() {
+            numbered
+        } else {
+            return Err(CoreError::Heif(
+                "HEIF decoder produced no output PNG".to_owned(),
+            ));
+        }
+    };
+
+    let png_bytes = std::fs::read(&resolved_out)?;
     let dyn_img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)?;
     let rgba_img = dyn_img.to_rgba8();
     let (width, height) = rgba_img.dimensions();
+    let rgba = rgba_img.into_raw();
+    let has_transparency = rgba_has_transparency(&rgba);
 
     Ok(DecodedImage {
         width,
         height,
-        rgba: rgba_img.into_raw(),
+        rgba,
+        has_transparency,
         format: ImageFormat::Heif,
         byte_len: bytes.len() as u64,
         path,
