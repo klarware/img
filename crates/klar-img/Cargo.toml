@@ -1,0 +1,15 @@
+[package]
+name = "klar-img"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Klar Img — clean, fast, cross-platform image viewer"
+
+[[bin]]
+name = "klar-img"
+path = "src/main.rs"
+
+[dependencies]
+klar-img-core.workspace = true
+klar-img-gui.workspace = true
+clap.workspace = true

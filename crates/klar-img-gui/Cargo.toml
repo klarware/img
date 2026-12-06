@@ -1,0 +1,11 @@
+[package]
+name = "klar-img-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform iced GUI frontend for Klar Img"
+
+[dependencies]
+klar-img-core.workspace = true
+iced.workspace = true
+rfd.workspace = true

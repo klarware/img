@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/klar-img-core",
+    "crates/klar-img-gui",
+    "crates/klar-img",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+klar-img-core = { path = "crates/klar-img-core" }
+klar-img-gui = { path = "crates/klar-img-gui" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+thiserror = "2"
+tempfile = "3"
+iced = { version = "0.13", features = ["canvas", "image"] }
+rfd = "0.15"
+clap = { version = "4", features = ["derive"] }

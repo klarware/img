@@ -1,0 +1,13 @@
+[package]
+name = "klar-img-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core image viewing and gallery engine for Klar Img (GUI agnostic)"
+
+[dependencies]
+image.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
