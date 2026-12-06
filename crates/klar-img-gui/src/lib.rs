@@ -171,7 +171,7 @@ impl GuiApp {
                 }
             }
             Message::OpenDialogFinished(None) => {}
-            Message::ExitApp => return iced::exit(),
+            Message::ExitApp => return fast_exit(),
             Message::Apply(cmd) => {
                 if let Err(e) = self.viewer.apply(cmd) {
                     self.status_msg = format!("Error: {e}");
@@ -340,7 +340,7 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        event::listen_with(|evt, _status, _id| match evt {
+        let events = event::listen_with(|evt, _status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modified_key,
@@ -357,7 +357,9 @@ impl GuiApp {
             Event::Window(window::Event::Opened { size, .. })
             | Event::Window(window::Event::Resized(size)) => Some(Message::ViewportResized(size)),
             _ => None,
-        })
+        });
+        let close = window::close_requests().map(|_| Message::ExitApp);
+        Subscription::batch([events, close])
     }
 
     fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
@@ -780,6 +782,13 @@ impl<'a> Program<Message> for ImageCanvas<'a> {
 }
 
 /// Launch the cross-platform `iced` GUI frontend.
+fn fast_exit() -> Task<Message> {
+    #[cfg(not(test))]
+    std::process::exit(0);
+    #[cfg(test)]
+    iced::exit()
+}
+
 pub fn run(viewer: Viewer) -> iced::Result {
     let initial = GuiApp::new(viewer);
     let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
@@ -788,6 +797,7 @@ pub fn run(viewer: Viewer) -> iced::Result {
         .theme(|_| Theme::Dark)
         .window(window::Settings {
             icon,
+            exit_on_close_request: false,
             ..window::Settings::default()
         })
         .run_with(move || (initial, Task::none()))
