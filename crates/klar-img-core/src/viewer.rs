@@ -665,4 +665,54 @@ mod tests {
         let viewer_small = Viewer::from_decoded(small);
         assert!((viewer_small.effective_zoom(1000.0, 1000.0) - 1.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn flip_vertical_rotate_ccw_and_reset_view() {
+        // 1x2 image: top=Red, bottom=Green
+        let decoded = DecodedImage {
+            width: 1,
+            height: 2,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            has_transparency: false,
+            format: ImageFormat::Png,
+            byte_len: 8,
+            path: None,
+        };
+        let mut viewer = Viewer::from_decoded(decoded);
+        viewer.apply(Command::FlipVertical).unwrap();
+        let (w, h, px) = viewer.transformed_rgba().unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(&px[0..4], &[0, 255, 0, 255]); // top = Green
+        assert_eq!(&px[4..8], &[255, 0, 0, 255]); // bottom = Red
+
+        viewer.apply(Command::RotateCcw).unwrap();
+        assert_eq!(viewer.display_dimensions(), Some((2, 1)));
+
+        viewer.apply(Command::ResetView).unwrap();
+        assert_eq!(viewer.rotation(), Rotation::Deg0);
+        assert_eq!(viewer.display_dimensions(), Some((1, 2)));
+        let (_, _, px) = viewer.transformed_rgba().unwrap();
+        assert_eq!(&px[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn transparency_detection_extension_check_and_missing_file_error() {
+        assert!(!crate::decode::rgba_has_transparency(&[
+            255, 0, 0, 255, 0, 255, 0, 255
+        ]));
+        assert!(crate::decode::rgba_has_transparency(&[
+            255, 0, 0, 255, 0, 255, 0, 128
+        ]));
+        assert!(crate::decode::is_supported_extension(Path::new(
+            "photo.HEIC"
+        )));
+        assert!(crate::decode::is_supported_extension(Path::new("icon.SVG")));
+        assert!(!crate::decode::is_supported_extension(Path::new(
+            "notes.txt"
+        )));
+
+        let err =
+            crate::decode::decode_file(Path::new("/nonexistent/klar_img_missing.png")).unwrap_err();
+        assert!(matches!(err, CoreError::Io(_)));
+    }
 }

@@ -1004,4 +1004,26 @@ mod tests {
         assert_eq!(app.open_menu, None);
         assert_eq!(app.viewer.fit_mode(), FitMode::ActualSize);
     }
+
+    #[test]
+    fn stale_async_load_is_ignored_and_matching_error_updates_status() {
+        let mut app = test_app();
+        app.load_gen = 5;
+
+        // Stale req_id (4 != 5) must be ignored
+        let _ = app.update(Message::LoadFinished {
+            req_id: 4,
+            gallery_idx: None,
+            result: Err("stale error".to_owned()),
+        });
+        assert!(app.status_msg.is_empty());
+
+        // Matching req_id (5) updates status message on error
+        let _ = app.update(Message::LoadFinished {
+            req_id: 5,
+            gallery_idx: None,
+            result: Err("Cannot open bad.png".to_owned()),
+        });
+        assert_eq!(app.status_msg, "Cannot open bad.png");
+    }
 }
